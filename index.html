@@ -15,7 +15,7 @@
   --sub: #666;
   --line: #ccc;
   --eta: #0b7a2b;
-  --delay: #d32f2f;
+  --alert: #d32f2f;
   --blue: #1a5fb4;
 }
 * { box-sizing: border-box; }
@@ -56,16 +56,17 @@ h1 { margin: 0; font-size: 1.4em; color: var(--blue); }
   border-left: 8px solid #888;
 }
 .stop-a h2 { border-left-color: #2e7d32; }
-.stop-b h2 { border-left-color: #00A0e9; }
+.stop-b h2 { border-left-color: #00A0E9; } /* 新都11と同じ色 */
 
 table { border-collapse: collapse; width: 100%; border: 1px solid var(--line); }
 th, td { padding: 0.45em 0.6em; border-bottom: 1px solid #ddd; text-align: left; white-space: nowrap; }
 th { background: #fafafa; font-size: 0.65em; color: var(--sub); }
 td.current-stop { white-space: normal; font-size: 0.85em; }
 td.eta { color: var(--eta); font-weight: 700; font-size: 1.5em; }
-td.delay { color: var(--delay); font-weight: 700; }
+/* 予備欄: 将来の用途のために幅だけ確保している（中身は空） */
+th.spare, td.spare { width: 5em; min-width: 5em; }
 tr.soon { background: #fdecea; }
-tr.soon td.eta { color: var(--delay); }
+tr.soon td.eta { color: var(--alert); }
 tbody:empty::after { content: "該当するバスはありません"; display: block; padding: 1em; color: #888; font-size: 0.8em; white-space: normal; }
 
 .route-badge { display: inline-block; font-weight: 700; padding: 0.1em 0.5em; border-radius: 4px; }
@@ -84,21 +85,21 @@ tbody:empty::after { content: "該当するバスはありません"; display: b
 
 <div class="page-header">
   <h1>大宮駅西口 行き</h1>
-  <div class="header-right"><span id="clock"></span><span id="status">読込中...</span></div>
+  <div class="header-right"><span id="clock">--:--</span><span id="status">読込中...</span></div>
 </div>
 
 <div class="stops-grid">
   <div class="section stop-a">
     <h2>大宮国際中等教育学校</h2>
     <table>
-      <thead><tr><th>系統</th><th>現在地</th><th>到着</th><th>遅延</th></tr></thead>
+      <thead><tr><th>系統</th><th>現在地</th><th>到着まで</th><th class="spare"></th></tr></thead>
       <tbody id="tbody-120034"></tbody>
     </table>
   </div>
   <div class="section stop-b">
     <h2>三橋四丁目</h2>
     <table>
-      <thead><tr><th>系統</th><th>現在地</th><th>到着</th><th>遅延</th></tr></thead>
+      <thead><tr><th>系統</th><th>現在地</th><th>到着まで</th><th class="spare"></th></tr></thead>
       <tbody id="tbody-120101"></tbody>
     </table>
   </div>
@@ -106,7 +107,8 @@ tbody:empty::after { content: "該当するバスはありません"; display: b
 
 <script>
 const CONFIG = {
-  WORKER_URL: "https://buspro-worker.mingsihongwu809.workers.dev/shinto11"
+  // 例: https://xxxx.workers.dev/shinto11 （同じホストの /time で時刻を取得します）
+  WORKER_URL: "__WORKER_URL__"
 };
 
 // 表示する行き先（これ以外は表示しない）
@@ -115,42 +117,107 @@ const TARGET_DESTINATION = "大宮駅西口";
 const MAX_ROWS = 5;
 // この分数以下は「まもなく」として行を強調
 const APPROACHING_THRESHOLD_MIN = 3;
+// データ更新間隔 / 時刻の再同期間隔
+const POLL_INTERVAL_MS = 30 * 1000;
+const TIME_RESYNC_INTERVAL_MS = 10 * 60 * 1000;
+// 時刻取得の往復がこれ以上かかった場合は精度が低いので採用しない
+const MAX_SYNC_RTT_MS = 5000;
 
 const ROUTE_CONFIG = {
   "401007": { name: "新都11", cssClass: "shinto11", destinations: { 0: "大宮駅西口", 1: "さいたま新都心駅西口" } },
   "406002": { name: "大31", cssClass: "r-406002", destinations: { 0: "大宮駅西口", 1: "指扇駅" } },
   "402008": { name: "大32", cssClass: "r-d3233", destinations: { 0: "大宮駅西口", 1: "加茂川団地" } },
   "402009": { name: "大33", cssClass: "r-d3233", destinations: { 0: "大宮駅西口", 1: "大宮南高校" } },
-  "410001": { name: "大34", cssClass: "r-green-std", destinations: { 0: "所沢駅東口", 1: "大宮駅西口" } },
+  "410001": { name: "大34", cssClass: "r-green-std", destinations: { 0: "大宮駅西口", 1: "所沢駅東口" } },
   "403006": { name: "大35", cssClass: "r-green-std", destinations: { 0: "大宮駅西口", 1: "ららぽーと富士見" } },
   "403001": { name: "大36", cssClass: "r-green-std", destinations: { 0: "大宮駅西口", 1: "（飯田宿）二ツ宮" } },
   "403003": { name: "大36-1", cssClass: "r-403003", destinations: { 0: "大宮駅西口", 1: "（三条町）二ツ宮" } },
   "403005": { name: "大37", cssClass: "r-green-std", destinations: { 0: "大宮駅西口", 1: "馬宮団地" } }
 };
 
+/* ---------- 時刻（PCの時計は使わず、Workerの時刻に同期） ---------- */
+
+let timeBaseServer = null; // 同期時点のサーバー時刻 (ms)
+let timeBasePerf = null;   // そのときの performance.now()
+let loadedDate = null;     // このページを開いた日（日本時間）
+
+// performance.now() は PC の時計を変更されても影響を受けないので、経過時間の計測に使う
+function nowMs() {
+  if (timeBaseServer === null) return null;
+  return timeBaseServer + (performance.now() - timeBasePerf);
+}
+
+function timeUrl() {
+  return new URL("/time", CONFIG.WORKER_URL).toString();
+}
+
+async function syncTime() {
+  try {
+    const t0 = performance.now();
+    const res = await fetch(timeUrl(), { cache: "no-store" });
+    const t1 = performance.now();
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    if (t1 - t0 > MAX_SYNC_RTT_MS) throw new Error("RTT too long");
+    const data = await res.json();
+    const serverNow = Number(data.now);
+    if (!isFinite(serverNow)) throw new Error("invalid time");
+    // サーバー時刻は往復のちょうど中間で取得されたものとみなす
+    timeBaseServer = serverNow;
+    timeBasePerf = (t0 + t1) / 2;
+    return true;
+  } catch (err) {
+    console.error("時刻の同期に失敗しました:", err);
+    return false;
+  }
+}
+
+// 日本時間で表示・判定する（端末のタイムゾーン設定にも依存しない）
+const jstTimeFmt = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hour12: false
+});
+const jstSecFmt = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+});
+const jstDateFmt = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tokyo" }); // YYYY-MM-DD
+
+/* ---------- バスデータ ---------- */
+
+let allBuses = []; // { targetStopId, routeId, currentStop, arrivalMs }
+
 function createRowHtml(bus) {
   const config = ROUTE_CONFIG[bus.routeId];
-  const soon = bus.totalEtaMin <= APPROACHING_THRESHOLD_MIN ? ' class="soon"' : '';
+  const soon = bus.etaMin <= APPROACHING_THRESHOLD_MIN ? ' class="soon"' : '';
   return `
     <tr${soon}>
       <td><span class="route-badge ${config.cssClass}">${config.name}</span></td>
       <td class="current-stop">${bus.currentStop}</td>
-      <td class="eta">${bus.totalEtaMin}分</td>
-      <td class="delay">${bus.delay > 0 ? `+${bus.delay}` : bus.delay}分</td>
+      <td class="eta">${bus.etaMin}分</td>
+      <td class="spare"></td>
     </tr>
   `;
 }
 
-function render(buses) {
+// 到着までの時間は、予測到着時刻 − 現在のサーバー時刻（遅延は足さない）
+function renderBuses() {
+  const n = nowMs();
+  if (n === null) return;
+
+  const list = allBuses
+    .map(b => ({ ...b, etaMin: Math.round((b.arrivalMs - n) / 60000) }))
+    .filter(b => b.etaMin >= 0)
+    .sort((a, b) => a.etaMin - b.etaMin);
+
   ["120034", "120101"].forEach(id => {
     document.getElementById("tbody-" + id).innerHTML =
-      buses.filter(b => b.targetStopId === id).slice(0, MAX_ROWS).map(createRowHtml).join("");
+      list.filter(b => b.targetStopId === id).slice(0, MAX_ROWS).map(createRowHtml).join("");
   });
 }
 
 async function load() {
+  if (nowMs() === null) return;
   try {
     const res = await fetch(CONFIG.WORKER_URL);
+    if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
 
     const tripMap = {};
@@ -158,7 +225,7 @@ async function load() {
       if (t.tripUpdate) tripMap[t.tripUpdate.trip.tripId] = t.tripUpdate;
     });
 
-    const allBuses = [];
+    const buses = [];
 
     data.vehicles.forEach(v => {
       if (!v.vehicle) return;
@@ -178,27 +245,23 @@ async function load() {
         if (s.stopId.startsWith("120034")) matchedStopId = "120034";
         if (s.stopId.startsWith("120101")) matchedStopId = "120101";
         if (!matchedStopId) return;
+        if (!s.arrival || !s.arrival.time) return;
 
-        const arrival = Number(s.arrival.time) * 1000;
-        const scheduledEtaMin = Math.round((arrival - Date.now()) / 60000);
-        const delay = Math.round((s.arrival.delay || 0) / 60);
-        const totalEtaMin = scheduledEtaMin + delay;
+        const arrivalMs = Number(s.arrival.time) * 1000;
+        if (!isFinite(arrivalMs)) return;
 
-        if (totalEtaMin >= 0) {
-          allBuses.push({
-            targetStopId: matchedStopId,
-            routeId: routeId,
-            currentStop: data.stopNameMap[vehicle.stopId] || vehicle.stopId || "走行中",
-            totalEtaMin: totalEtaMin,
-            delay: delay
-          });
-        }
+        buses.push({
+          targetStopId: matchedStopId,
+          routeId: routeId,
+          currentStop: data.stopNameMap[vehicle.stopId] || vehicle.stopId || "走行中",
+          arrivalMs: arrivalMs
+        });
       });
     });
 
-    allBuses.sort((a, b) => a.totalEtaMin - b.totalEtaMin);
-    render(allBuses);
-    document.getElementById("status").textContent = "更新 " + new Date().toLocaleTimeString("ja-JP");
+    allBuses = buses;
+    renderBuses();
+    document.getElementById("status").textContent = "更新 " + jstSecFmt.format(nowMs());
   } catch (err) {
     // 通信失敗時は直前の表示を残し、状態だけ知らせる
     console.error("バスデータの取得に失敗しました:", err);
@@ -206,16 +269,44 @@ async function load() {
   }
 }
 
-function tickClock() {
-  document.getElementById("clock").textContent =
-    new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+/* ---------- 毎秒の処理（時計・日付またぎ・表示更新） ---------- */
+
+function tick() {
+  const n = nowMs();
+  if (n === null) {
+    document.getElementById("clock").textContent = "--:--";
+    return;
+  }
+  document.getElementById("clock").textContent = jstTimeFmt.format(n);
+
+  // 日付（日本時間）が変わったらページを再読み込み
+  const today = jstDateFmt.format(n);
+  if (loadedDate === null) {
+    loadedDate = today;
+  } else if (today !== loadedDate) {
+    location.reload();
+    return;
+  }
+
+  renderBuses(); // 到着までの分数を、次の通信を待たずに更新する
 }
 
-// 常時掲示用: タブが非表示でも止めずに更新し続ける
-load();
-setInterval(load, 30000);
-tickClock();
-setInterval(tickClock, 1000);
+/* ---------- 起動 ---------- */
+
+(async function init() {
+  // 最初に時刻を同期（成功するまで再試行）
+  while (!(await syncTime())) {
+    document.getElementById("status").textContent = "時刻取得エラー（再試行中）";
+    await new Promise(r => setTimeout(r, 5000));
+  }
+  tick();
+  setInterval(tick, 1000);
+  setInterval(syncTime, TIME_RESYNC_INTERVAL_MS);
+
+  // 常時掲示用: タブが非表示でも止めずに更新し続ける
+  await load();
+  setInterval(load, POLL_INTERVAL_MS);
+})();
 </script>
 </body>
 </html>
