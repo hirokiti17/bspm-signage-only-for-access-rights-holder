@@ -306,6 +306,33 @@ function tick() {
   await load();
   setInterval(load, POLL_INTERVAL_MS);
 })();
+
+/* ---------- スリープ対策 ---------- */
+
+  
+let wakeLock = null;
+
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      console.log('Wake Lock 有効');
+    }
+  } catch (err) {
+    console.error('Wake Lock 失敗:', err);
+  }
+}
+
+// ページ読み込み時に実行
+requestWakeLock();
+
+// タブ切り替えや最小化から戻った際に再取得
+document.addEventListener('visibilitychange', () => {
+  if (wakeLock !== null && document.visibilityState === 'visible') {
+    requestWakeLock();
+  }
+});
+
 </script>
 </body>
 </html>
